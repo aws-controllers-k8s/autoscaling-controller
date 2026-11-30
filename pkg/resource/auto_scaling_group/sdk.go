@@ -768,9 +768,13 @@ func (rm *resourceManager) sdkCreate(
 			}
 		}
 	}()
-	if ko.Spec.Tags != nil {
+	if err = rm.initializeMetricsCollection(ctx, ko); err != nil {
+		return nil, err
+	}
+	if ko.Spec.Tags != nil || ko.Spec.EnabledMetricNames != nil {
 		ackcondition.SetSynced(&resource{ko}, corev1.ConditionFalse, nil, nil)
 	}
+
 	return &resource{ko}, nil
 }
 
@@ -1388,8 +1392,6 @@ func (rm *resourceManager) sdkUpdate(
 	defer func() {
 		exit(err)
 	}()
-	updatedDesired := desired.DeepCopy()
-	updatedDesired.SetStatus(latest)
 	if delta.DifferentAt("Spec.Tags") {
 		name := string(*latest.ko.Spec.Name)
 		err = syncTags(
@@ -1401,9 +1403,12 @@ func (rm *resourceManager) sdkUpdate(
 			return nil, err
 		}
 	}
-	if !delta.DifferentExcept("Spec.Tags") {
-		return rm.concreteResource(updatedDesired), nil
+	if !delta.DifferentExcept("Spec.Tags", enabledMetricsDeltaPath) {
+		ko := desired.ko.DeepCopy()
+		latest.ko.Status.DeepCopyInto(&ko.Status)
+		return &resource{ko}, rm.updateMetricsCollection(ctx, ko, latest, delta)
 	}
+
 	input, err := rm.newUpdateRequestPayload(ctx, desired, delta)
 	if err != nil {
 		return nil, err
@@ -1421,6 +1426,10 @@ func (rm *resourceManager) sdkUpdate(
 	ko := desired.ko.DeepCopy()
 
 	rm.setStatusDefaults(ko)
+	if err = rm.updateMetricsCollection(ctx, ko, latest, delta); err != nil {
+		return &resource{ko}, err
+	}
+
 	return &resource{ko}, nil
 }
 

@@ -1,5 +1,3 @@
-updatedDesired := desired.DeepCopy()
-updatedDesired.SetStatus(latest)
 if delta.DifferentAt("Spec.Tags") {
     name := string(*latest.ko.Spec.Name)
     err = syncTags(
@@ -11,6 +9,8 @@ if delta.DifferentAt("Spec.Tags") {
         return nil, err
     }
 }
-if !delta.DifferentExcept("Spec.Tags") {
-    return rm.concreteResource(updatedDesired), nil
+if !delta.DifferentExcept("Spec.Tags", enabledMetricsDeltaPath) {
+    ko := desired.ko.DeepCopy()
+    latest.ko.Status.DeepCopyInto(&ko.Status)
+    return &resource{ko}, rm.updateMetricsCollection(ctx, ko, latest, delta)
 }
