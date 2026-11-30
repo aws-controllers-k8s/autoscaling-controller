@@ -74,7 +74,7 @@ def auto_scaling_group_without_metrics():
 
 def _wait_for_aws_metrics(autoscaling_client, asg_name, expected):
     expected_metrics = {(name, "1Minute") for name in expected}
-    for _ in range(30):
+    for _ in range(60):
         response = autoscaling_client.describe_auto_scaling_groups(
             AutoScalingGroupNames=[asg_name]
         )
@@ -91,7 +91,7 @@ def _wait_for_aws_metrics(autoscaling_client, asg_name, expected):
 
 def _wait_for_synced_metrics(ref, autoscaling_client, asg_name, expected, generation=0):
     expected_metrics = {(name, "1Minute") for name in expected}
-    for _ in range(30):
+    for _ in range(60):
         resource = k8s.get_resource(ref)
         status = resource.get("status", {})
         observed = {
