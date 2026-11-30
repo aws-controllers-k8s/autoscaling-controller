@@ -15,9 +15,11 @@ package auto_scaling_group
 
 import (
 	"context"
+	"fmt"
 
 	ackcompare "github.com/aws-controllers-k8s/runtime/pkg/compare"
 	ackcondition "github.com/aws-controllers-k8s/runtime/pkg/condition"
+	ackrtlog "github.com/aws-controllers-k8s/runtime/pkg/runtime/log"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	svcsdk "github.com/aws/aws-sdk-go-v2/service/autoscaling"
 	corev1 "k8s.io/api/core/v1"
@@ -55,6 +57,20 @@ func enabledMetricNames(metrics []*svcapitypes.EnabledMetric) sets.Set[string] {
 	return names
 }
 
+func (rm *resourceManager) initializeMetricsCollection(ctx context.Context, ko *svcapitypes.AutoScalingGroup) error {
+	metrics := requestedMetricNames(ko.Spec.EnabledMetricNames)
+	if len(metrics) == 0 {
+		return nil
+	}
+
+	// AWS applies the initial list through a separate call after group creation.
+	if err := rm.enableMetricsCollection(ctx, ko.Spec.Name, sets.List(metrics), "CREATE"); err != nil {
+		ackrtlog.FromContext(ctx).Info("failed to enable initial metrics after Auto Scaling group creation", "error", err.Error())
+		return fmt.Errorf("enable initial metrics after Auto Scaling group creation: %w", err)
+	}
+	return nil
+}
+
 func (rm *resourceManager) updateMetricsCollection(
 	ctx context.Context,
 	ko *svcapitypes.AutoScalingGroup,
@@ -72,13 +88,7 @@ func (rm *resourceManager) updateMetricsCollection(
 	// metrics. Enable additions first so an invalid metric leaves existing
 	// collection in place.
 	if additions := desired.Difference(current); len(additions) > 0 {
-		_, err := rm.sdkapi.EnableMetricsCollection(ctx, &svcsdk.EnableMetricsCollectionInput{
-			AutoScalingGroupName: groupName,
-			Granularity:          aws.String("1Minute"),
-			Metrics:              sets.List(additions),
-		})
-		rm.metrics.RecordAPICall("UPDATE", "EnableMetricsCollection", err)
-		if err != nil {
+		if err := rm.enableMetricsCollection(ctx, groupName, sets.List(additions), "UPDATE"); err != nil {
 			return err
 		}
 	}
@@ -96,4 +106,14 @@ func (rm *resourceManager) updateMetricsCollection(
 	// Let the next reconciliation read the metrics after AWS processes the change.
 	ackcondition.SetSynced(&resource{ko}, corev1.ConditionFalse, nil, nil)
 	return nil
+}
+
+func (rm *resourceManager) enableMetricsCollection(ctx context.Context, groupName *string, metrics []string, operation string) error {
+	_, err := rm.sdkapi.EnableMetricsCollection(ctx, &svcsdk.EnableMetricsCollectionInput{
+		AutoScalingGroupName: groupName,
+		Granularity:          aws.String("1Minute"),
+		Metrics:              metrics,
+	})
+	rm.metrics.RecordAPICall(operation, "EnableMetricsCollection", err)
+	return err
 }

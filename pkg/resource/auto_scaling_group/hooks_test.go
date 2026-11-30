@@ -24,8 +24,10 @@ import (
 	"testing"
 
 	ackv1alpha1 "github.com/aws-controllers-k8s/runtime/apis/core/v1alpha1"
+	ackcompare "github.com/aws-controllers-k8s/runtime/pkg/compare"
 	ackcondition "github.com/aws-controllers-k8s/runtime/pkg/condition"
 	ackerr "github.com/aws-controllers-k8s/runtime/pkg/errors"
+	"github.com/aws-controllers-k8s/runtime/pkg/featuregate"
 	ackmetrics "github.com/aws-controllers-k8s/runtime/pkg/metrics"
 	ackrt "github.com/aws-controllers-k8s/runtime/pkg/runtime"
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -185,29 +187,118 @@ func TestEnabledMetricsConvergesOnNextRead(t *testing.T) {
 
 func TestEnabledMetricsCreate(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		requested  []string
-		wantUpdate bool
+		name             string
+		requested        []string
+		ignoreFieldDrift bool
+		ignoredPaths     string
+		wantUpdate       bool
 	}{
-		{name: "omitted"},
-		{name: "empty list", requested: []string{}, wantUpdate: true},
+		{name: "omitted", ignoreFieldDrift: true, ignoredPaths: "spec.enabledMetrics"},
 		{
-			name: "enable after creation", requested: []string{"GroupMinSize"}, wantUpdate: true,
+			name: "empty list", requested: []string{},
+			ignoreFieldDrift: true, ignoredPaths: "spec.enabledMetrics", wantUpdate: true,
+		},
+		{
+			name: "unannotated metrics", requested: []string{"GroupMinSize"}, wantUpdate: true,
+		},
+		{
+			name: "annotated metrics with feature gate on", requested: []string{"GroupMinSize"},
+			ignoreFieldDrift: true, ignoredPaths: "spec.desiredCapacity, spec.enabledMetrics",
+			wantUpdate: true,
+		},
+		{
+			name: "annotated metrics with feature gate off", requested: []string{"GroupMinSize"},
+			ignoredPaths: "spec.enabledMetrics", wantUpdate: true,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rm, calls := newMetricsTestManager(t)
-			created, err := rm.sdkCreate(t.Context(), metricsTestResource(tc.requested, nil))
+			rm.cfg.FeatureGates = featuregate.FeatureGates{featuregate.IgnoreFieldDrift: {Enabled: tc.ignoreFieldDrift}}
+			desired := metricsTestResource(tc.requested, nil)
+			if tc.ignoredPaths != "" {
+				desired.ko.Annotations = map[string]string{ackv1alpha1.AnnotationIgnoreFieldDrift: tc.ignoredPaths}
+			}
+			created, err := rm.sdkCreate(t.Context(), desired)
 			if err != nil {
 				t.Fatal(err)
 			}
-			assertCalls(t, *calls, "CreateAutoScalingGroup")
+			wantCalls := []string{"CreateAutoScalingGroup"}
+			if len(tc.requested) > 0 {
+				wantCalls = append(wantCalls, "EnableMetricsCollection GroupMinSize")
+			}
+			assertCalls(t, *calls, wantCalls...)
 			assertRequestedMetrics(t, created.ko.Spec.EnabledMetricNames, tc.requested)
 
 			condition := ackcondition.Synced(created)
 			if got := condition != nil && condition.Status == corev1.ConditionFalse; got != tc.wantUpdate {
 				t.Fatalf("create requested an update = %t, want %t", got, tc.wantUpdate)
 			}
+		})
+	}
+}
+
+func TestEnabledMetricsFailureAfterCreate(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		ignoreMetricsDrift bool
+	}{
+		{name: "unannotated metrics"},
+		{name: "ignore metrics drift", ignoreMetricsDrift: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			desired := metricsTestResource([]string{"InvalidMetric"}, nil)
+			desired.ko.Finalizers = []string{FinalizerString}
+			rm, calls := newMetricsTestManager(t)
+			if tc.ignoreMetricsDrift {
+				desired.ko.Annotations = map[string]string{ackv1alpha1.AnnotationIgnoreFieldDrift: "spec.enabledMetrics"}
+				rm.cfg.FeatureGates = featuregate.FeatureGates{featuregate.IgnoreFieldDrift: {Enabled: true}}
+			}
+
+			created, err := rm.sdkCreate(t.Context(), desired)
+			if !ackerr.IsPostCreateError(err) {
+				t.Fatalf("create error = %v, want post-create error", err)
+			}
+			awsErr, ok := ackerr.AWSError(err)
+			if !ok || awsErr.ErrorCode() != "ValidationError" {
+				t.Fatalf("create error = %v, want the original AWS validation error", err)
+			}
+			if created == nil || aws.ToString(created.ko.Spec.Name) != metricsTestGroupName ||
+				!slices.Contains(created.ko.Finalizers, FinalizerString) {
+				t.Fatalf("create must return the group identifier and finalizer after the metrics error: %v", created)
+			}
+			assertCalls(t, *calls, "CreateAutoScalingGroup", "EnableMetricsCollection InvalidMetric")
+
+			*calls = nil
+			createdResource, err := rm.Create(t.Context(), desired)
+			if !errors.Is(err, ackerr.Terminal) {
+				t.Fatalf("create error = %v, want terminal error for an invalid metric", err)
+			}
+			condition := ackcondition.Terminal(createdResource)
+			if condition == nil || condition.Status != corev1.ConditionTrue ||
+				!strings.Contains(aws.ToString(condition.Message), "InvalidMetric") {
+				t.Fatalf("terminal condition = %v, want the AWS validation message", condition)
+			}
+
+			// The next reconcile reads the existing group. Model the delta the
+			// runtime passes to Update after it filters any ignored paths.
+			observed, err := rm.ReadOne(t.Context(), desired)
+			if err != nil {
+				t.Fatal(err)
+			}
+			desired.ko.Spec.MaxSize = aws.Int64(5)
+			desired.ko.Spec.EnabledMetricNames = aws.StringSlice([]string{"GroupMinSize"})
+			delta := ackcompare.NewDelta()
+			delta.Add("Spec.MaxSize", int64(5), int64(3))
+			wantCalls := []string{"CreateAutoScalingGroup", "EnableMetricsCollection InvalidMetric",
+				"DescribeAutoScalingGroups", "UpdateAutoScalingGroup MaxSize=5"}
+			if !tc.ignoreMetricsDrift {
+				delta.Add(enabledMetricsDeltaPath, []string{"GroupMinSize"}, []string{})
+				wantCalls = append(wantCalls, "EnableMetricsCollection GroupMinSize")
+			}
+			if _, err := rm.Update(t.Context(), desired, observed, delta); err != nil {
+				t.Fatal(err)
+			}
+			assertCalls(t, *calls, wantCalls...)
 		})
 	}
 }
