@@ -19,7 +19,6 @@ import (
 
 	ackcompare "github.com/aws-controllers-k8s/runtime/pkg/compare"
 	ackcondition "github.com/aws-controllers-k8s/runtime/pkg/condition"
-	ackrtlog "github.com/aws-controllers-k8s/runtime/pkg/runtime/log"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	svcsdk "github.com/aws/aws-sdk-go-v2/service/autoscaling"
 	corev1 "k8s.io/api/core/v1"
@@ -65,7 +64,6 @@ func (rm *resourceManager) initializeMetricsCollection(ctx context.Context, ko *
 
 	// AWS applies the initial list through a separate call after group creation.
 	if err := rm.enableMetricsCollection(ctx, ko.Spec.Name, sets.List(metrics), "CREATE"); err != nil {
-		ackrtlog.FromContext(ctx).Info("failed to enable initial metrics after Auto Scaling group creation", "error", err.Error())
 		return fmt.Errorf("enable initial metrics after Auto Scaling group creation: %w", err)
 	}
 	return nil
