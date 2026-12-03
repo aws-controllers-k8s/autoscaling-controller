@@ -1,0 +1,213 @@
+# Runs the AutoScalingGroup e2e tests against the AWS Emulator, tracked in
+# https://github.com/aws-controllers-k8s/community/issues/3217. See test/e2e/EMULATOR.md.
+#
+# The controller runs out-of-cluster because ACK runtime v0.68.0 fails every reconcile
+# when a CA bundle is configured (https://github.com/aws-controllers-k8s/community/issues/2915).
+# The emulator serves a certificate trusted only through a CA bundle, so the controller
+# gets the emulator CA via SSL_CERT_FILE instead. AWS_CA_BUNDLE is set only on the test
+# steps (step-level env) so the controller process never sees it.
+
+name: e2e-emulator
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      run_all:
+        type: boolean
+        default: false
+        description: "Run emulator_skip-marked tests too (re-classification)"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  e2e-emulator:
+    name: e2e-emulator
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      EMULATOR_VERSION: "1.0.1036"
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          # acktest imports distutils, which was removed in Python 3.12.
+          python-version: "3.11"
+
+      - name: Install AWS Emulator
+        run: |
+          set -euo pipefail
+          base="https://downloads.aws.com/aws-emulator/packages/aws-emulator/LTS"
+          deb="aws-emulator_${EMULATOR_VERSION}-1_amd64.deb"
+          mkdir -p "$RUNNER_TEMP/emulator-pkg"
+          cd "$RUNNER_TEMP/emulator-pkg"
+          curl -fsSL -o aws-emulator.deb "$base/$deb"
+          curl -fsSL -o aws-emulator.deb.sig "$base/$deb.sig"
+          curl -fsSL -o signing-key.asc https://downloads.aws.com/keys/gpg/current.asc
+
+          # Use a dedicated keyring so the only key that can validate the signature is the
+          # downloaded one, then require the signature to be made by the expected primary key.
+          export GNUPGHOME="$RUNNER_TEMP/gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          gpg --batch --import signing-key.asc
+          gpg --batch --status-fd 1 --verify aws-emulator.deb.sig aws-emulator.deb > verify.status
+          expected=98BCF336A3BE53B734E967C52E5BF49BD940F624
+          if ! grep -qE "^\[GNUPG:\] VALIDSIG .* ${expected}\$" verify.status; then
+            echo "::error::emulator package is not signed by ${expected}"
+            cat verify.status
+            exit 1
+          fi
+          unset GNUPGHOME
+
+          sudo apt-get install -y ./aws-emulator.deb
+          aws-emulator -v
+
+      - name: Start AWS Emulator
+        run: |
+          set -euo pipefail
+          nohup aws-emulator --telemetry off > "$RUNNER_TEMP/emulator.log" 2>&1 &
+          emulator_pid=$!
+          for _ in $(seq 1 30); do
+            if curl -sf --cacert "$HOME/.aws/emulator/9297/ca.pem" https://127.0.0.1:9297/__admin/health > /dev/null; then
+              echo "EMU_DIR=$HOME/.aws/emulator/9297" >> "$GITHUB_ENV"
+              exit 0
+            fi
+            kill -0 "$emulator_pid" 2>/dev/null || { cat "$RUNNER_TEMP/emulator.log"; exit 1; }
+            sleep 1
+          done
+          echo "::error::AWS Emulator did not become healthy"
+          cat "$RUNNER_TEMP/emulator.log"
+          exit 1
+
+      - name: Create kind cluster
+        run: |
+          set -euo pipefail
+          kind version
+          kind create cluster --name ack-emulator --wait 120s
+          kubectl apply -k config/crd
+
+      - name: Start controller
+        run: |
+          set -euo pipefail
+          go build -o bin/controller ./cmd/controller
+          # Workaround for community#2915: the controller must not see AWS_CA_BUNDLE, and
+          # AWS_CONFIG_FILE points at an empty file so it cannot pick up a ca_bundle entry
+          # from ~/.aws/config. The emulator CA is passed via SSL_CERT_FILE instead. This
+          # controller process runs outside the kind cluster because the emulator
+          # certificate is only valid for 127.0.0.1.
+          : > "$RUNNER_TEMP/empty-aws-config"
+          env -u AWS_CA_BUNDLE -u AWS_ENDPOINT_URL -u AWS_PROFILE \
+            -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u AWS_SESSION_TOKEN \
+            AWS_CONFIG_FILE="$RUNNER_TEMP/empty-aws-config" \
+            AWS_SHARED_CREDENTIALS_FILE="$EMU_DIR/emulator_credentials" \
+            SSL_CERT_FILE="$EMU_DIR/ca.pem" \
+            AWS_EC2_METADATA_DISABLED=true \
+            nohup ./bin/controller \
+              --aws-region us-east-1 \
+              --aws-endpoint-url https://127.0.0.1:9297 \
+              --aws-identity-endpoint-url https://127.0.0.1:9297 \
+              --metrics-addr 127.0.0.1:8080 \
+              --healthz-addr 127.0.0.1:8081 \
+              --log-level debug > "$RUNNER_TEMP/controller.log" 2>&1 &
+          controller_pid=$!
+          for _ in $(seq 1 60); do
+            if curl -sf http://127.0.0.1:8081/readyz > /dev/null; then
+              exit 0
+            fi
+            kill -0 "$controller_pid" 2>/dev/null || { cat "$RUNNER_TEMP/controller.log"; exit 1; }
+            sleep 2
+          done
+          echo "::error::controller did not become ready"
+          cat "$RUNNER_TEMP/controller.log"
+          exit 1
+
+      - name: Install test dependencies
+        run: |
+          set -euo pipefail
+          # pytest is pinned to a release compatible with the pytest-xdist==3.5.0 that acktest pins.
+          python -m pip install -r test/e2e/requirements.txt pytest==8.3.5
+
+      - name: Run emulator harness self-tests
+        run: |
+          set -euo pipefail
+          PYTHONPATH="$PWD/test" python -m pytest -p pytester test/emulator_selftest -q
+
+      - name: Run e2e tests
+        working-directory: test/e2e
+        env:
+          AWS_ENDPOINT_URL: https://127.0.0.1:9297
+          AWS_SHARED_CREDENTIALS_FILE: ${{ env.EMU_DIR }}/emulator_credentials
+          AWS_CONFIG_FILE: ${{ env.EMU_DIR }}/config
+          AWS_CA_BUNDLE: ${{ env.EMU_DIR }}/ca.pem
+          AWS_EC2_METADATA_DISABLED: "true"
+          AWS_DISABLE_HOST_PREFIX_INJECTION: "true"
+          AWS_REGION: us-east-1
+          AWS_DEFAULT_REGION: us-east-1
+          # Only the value 'emulator' (case-insensitive) skips emulator_skip-marked tests
+          # (see test/e2e/emulator_target.py). A manual run with run_all=true uses 'all'.
+          ACK_TEST_TARGET: ${{ (github.event_name == 'workflow_dispatch' && inputs.run_all) && 'all' || 'emulator' }}
+        run: |
+          set -euo pipefail
+          python - <<'EOF'
+          import boto3
+          account = boto3.client("sts").get_caller_identity()["Account"]
+          if account != "000000000000":
+              raise SystemExit(f"refusing to run: expected emulator account, got {account}")
+          EOF
+          PYTHONPATH=.. python service_bootstrap.py
+          PYTHONPATH=.. python -m pytest -n 1 --dist no -o log_cli=true --log-cli-level INFO -rA .
+
+      - name: Clean up e2e resources
+        if: always()
+        working-directory: test/e2e
+        continue-on-error: true
+        env:
+          AWS_ENDPOINT_URL: https://127.0.0.1:9297
+          AWS_SHARED_CREDENTIALS_FILE: ${{ env.EMU_DIR }}/emulator_credentials
+          AWS_CONFIG_FILE: ${{ env.EMU_DIR }}/config
+          AWS_CA_BUNDLE: ${{ env.EMU_DIR }}/ca.pem
+          AWS_EC2_METADATA_DISABLED: "true"
+          AWS_DISABLE_HOST_PREFIX_INJECTION: "true"
+          AWS_REGION: us-east-1
+          AWS_DEFAULT_REGION: us-east-1
+          ACK_TEST_TARGET: ${{ (github.event_name == 'workflow_dispatch' && inputs.run_all) && 'all' || 'emulator' }}
+        run: PYTHONPATH=.. python service_cleanup.py
+
+      - name: Show controller and emulator logs
+        if: always()
+        run: |
+          echo "::group::controller.log"
+          tail -n 500 "$RUNNER_TEMP/controller.log" || true
+          echo "::endgroup::"
+          echo "::group::emulator.log"
+          tail -n 500 "$RUNNER_TEMP/emulator.log" || true
+          echo "::endgroup::"
+
+      - name: Upload controller and emulator logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-emulator-logs
+          path: |
+            ${{ runner.temp }}/controller.log
+            ${{ runner.temp }}/emulator.log
+          if-no-files-found: warn
+
+      - name: Delete kind cluster
+        if: always()
+        run: kind delete cluster --name ack-emulator
