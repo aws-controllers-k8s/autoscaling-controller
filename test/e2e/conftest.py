@@ -16,6 +16,8 @@ import pytest
 
 from acktest import k8s
 
+from e2e.emulator_target import apply_emulator_skips, register_markers
+
 def pytest_addoption(parser):
     parser.addoption("--runslow", action="store_true", default=False, help="run slow tests")
 
@@ -26,8 +28,10 @@ def pytest_configure(config):
     config.addinivalue_line(
         "markers", "slow: mark test as slow to run"
     )
+    register_markers(config)
 
 def pytest_collection_modifyitems(config, items):
+    apply_emulator_skips(items)
     if config.getoption("--runslow"):
         return
     skip_slow = pytest.mark.skip(reason="need --runslow option to run")
