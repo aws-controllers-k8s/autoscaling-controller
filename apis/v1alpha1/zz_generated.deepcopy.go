@@ -393,6 +393,11 @@ func (in *AutoScalingGroupSpec) DeepCopyInto(out *AutoScalingGroupSpec) {
 		*out = new(string)
 		**out = **in
 	}
+	if in.RemoveTerminationHooksOnDelete != nil {
+		in, out := &in.RemoveTerminationHooksOnDelete, &out.RemoveTerminationHooksOnDelete
+		*out = new(bool)
+		**out = **in
+	}
 	if in.ServiceLinkedRoleARN != nil {
 		in, out := &in.ServiceLinkedRoleARN, &out.ServiceLinkedRoleARN
 		*out = new(string)

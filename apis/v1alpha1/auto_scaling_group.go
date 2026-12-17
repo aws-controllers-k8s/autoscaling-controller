@@ -228,6 +228,19 @@ type AutoScalingGroupSpec struct {
 	//
 	// Regex Pattern: `^[\u0020-\uD7FF\uE000-\uFFFD\uD800\uDC00-\uDBFF\uDFFF\r\n\t]*$`
 	PlacementGroup *string `json:"placementGroup,omitempty"`
+	// Remove matching termination lifecycle hooks before deleting the Auto
+	// Scaling group. A hook must be declared in lifecycleHookSpecificationList
+	// and have the termination transition in EC2 Auto Scaling. Removing a
+	// hook also releases any pending termination actions for that hook,
+	// allowing instances to terminate before the hook handler completes.
+	// Defaults to false. Omit the field or set it to false to use the
+	// standard force-delete path.
+	// ACK sends the group delete request only after hook cleanup succeeds.
+	// ACK retries retryable cleanup errors and skips hooks that it already
+	// removed. Terminal errors stop automatic retries. A persistent cleanup
+	// error can block deletion until an operator corrects the cause.
+	// +optional
+	RemoveTerminationHooksOnDelete *bool `json:"removeTerminationHooksOnDelete,omitempty"`
 	// The Amazon Resource Name (ARN) of the service-linked role that the Auto Scaling
 	// group uses to call other Amazon Web Services service on your behalf. By default,
 	// Amazon EC2 Auto Scaling uses a service-linked role named AWSServiceRoleForAutoScaling,

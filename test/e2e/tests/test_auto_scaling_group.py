@@ -28,7 +28,7 @@ RESOURCE_PLURAL = "autoscalinggroups"
 INITIAL_METRICS = ["GroupDesiredCapacity", "GroupInServiceInstances"]
 
 
-def _create_auto_scaling_group(enabled_metrics=None):
+def _create_auto_scaling_group(enabled_metrics=None, *, spec_overrides=None):
     resource_name = random_suffix_name("ack-test-asg", 32)
     
     replacements = REPLACEMENT_VALUES.copy()
@@ -40,6 +40,8 @@ def _create_auto_scaling_group(enabled_metrics=None):
     )
     if enabled_metrics is not None:
         resource_data["spec"]["enabledMetrics"] = enabled_metrics
+    if spec_overrides:
+        resource_data["spec"].update(spec_overrides)
     logging.debug(resource_data)
 
     # Create the k8s resource
@@ -53,8 +55,9 @@ def _create_auto_scaling_group(enabled_metrics=None):
         assert cr is not None
         yield ref, cr
     finally:
-        _, deleted = k8s.delete_custom_resource(ref, 3, 10)
-        assert deleted
+        if k8s.get_resource_exists(ref):
+            _, deleted = k8s.delete_custom_resource(ref, 3, 10)
+            assert deleted
 
 
 @pytest.fixture(scope="module")
@@ -70,6 +73,21 @@ def auto_scaling_group_with_metrics():
 @pytest.fixture
 def auto_scaling_group_without_metrics():
     yield from _create_auto_scaling_group()
+
+
+@pytest.fixture
+def auto_scaling_group_with_termination_hook():
+    yield from _create_auto_scaling_group(spec_overrides={
+        "removeTerminationHooksOnDelete": True,
+        "lifecycleHookSpecificationList": [
+            {
+                "lifecycleHookName": "ack-test-drain",
+                "lifecycleTransition": "autoscaling:EC2_INSTANCE_TERMINATING",
+                "heartbeatTimeout": 900,
+                "defaultResult": "CONTINUE",
+            }
+        ],
+    })
 
 
 def _wait_for_aws_metrics(autoscaling_client, asg_name, expected):
@@ -170,6 +188,33 @@ class TestAutoScalingGroup:
         assert asg["MinSize"] == cr["spec"]["minSize"]
         assert asg["MaxSize"] == cr["spec"]["maxSize"]
         assert asg["DesiredCapacity"] == cr["spec"].get("desiredCapacity", cr["spec"]["minSize"])
+
+    @pytest.mark.slow
+    def test_delete_with_termination_hook(
+        self, autoscaling_client, auto_scaling_group_with_termination_hook
+    ):
+        ref, cr = auto_scaling_group_with_termination_hook
+        asg_name = cr["spec"]["name"]
+        assert cr["spec"]["removeTerminationHooksOnDelete"] is True
+        assert k8s.wait_on_condition(ref, "ACK.ResourceSynced", "True", wait_periods=5)
+        autoscaling_client.get_waiter("group_in_service").wait(
+            AutoScalingGroupNames=[asg_name],
+        )
+        hooks = autoscaling_client.describe_lifecycle_hooks(AutoScalingGroupName=asg_name)
+        assert any(
+            hook["LifecycleHookName"] == "ack-test-drain"
+            and hook["LifecycleTransition"] == "autoscaling:EC2_INSTANCE_TERMINATING"
+            for hook in hooks["LifecycleHooks"]
+        )
+
+        _, deleted = k8s.delete_custom_resource(ref, wait_periods=6, period_length=10)
+        assert deleted
+        # AWS may accept deletion before removing the group. Check its actual
+        # disappearance within a window shorter than the hook heartbeat.
+        autoscaling_client.get_waiter("group_not_exists").wait(
+            AutoScalingGroupNames=[asg_name],
+            WaiterConfig={"Delay": 10, "MaxAttempts": 24},
+        )
 
     def test_no_reconciliation_churn(self, simple_auto_scaling_group):
         """Test that the controller does not perform unnecessary updates after sync.
