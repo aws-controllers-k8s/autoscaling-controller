@@ -742,6 +742,15 @@ spec:
 
                   Regex Pattern: `^[\u0020-\uD7FF\uE000-\uFFFD\uD800\uDC00-\uDBFF\uDFFF\r\n\t]*$`
                 type: string
+              removeTerminationHooksOnDelete:
+                description: |-
+                  Remove matching termination lifecycle hooks before deleting the Auto
+                  Scaling group. A hook must be declared in lifecycleHookSpecificationList
+                  and have the termination transition in EC2 Auto Scaling. Removing a
+                  hook also releases any pending termination actions for that hook,
+                  allowing instances to terminate before the hook handler completes.
+                  Defaults to false.
+                type: boolean
               serviceLinkedRoleARN:
                 description: |-
                   The Amazon Resource Name (ARN) of the service-linked role that the Auto Scaling

@@ -345,9 +345,9 @@ func assertObservedMetrics(t *testing.T, got *resource, want ...string) {
 	}
 }
 
-type metricsHTTPClient func(*http.Request) (*http.Response, error)
+type testSDKHTTPClient func(*http.Request) (*http.Response, error)
 
-func (f metricsHTTPClient) Do(req *http.Request) (*http.Response, error) {
+func (f testSDKHTTPClient) Do(req *http.Request) (*http.Response, error) {
 	return f(req)
 }
 
@@ -367,7 +367,7 @@ func newMetricsTestManager(t *testing.T, readback ...string) (*resourceManager, 
 		sdkapi: svcsdk.New(svcsdk.Options{
 			Region:      "us-west-2",
 			Credentials: aws.AnonymousCredentials{},
-			HTTPClient: metricsHTTPClient(func(req *http.Request) (*http.Response, error) {
+			HTTPClient: testSDKHTTPClient(func(req *http.Request) (*http.Response, error) {
 				if err := req.ParseForm(); err != nil {
 					return nil, err
 				}

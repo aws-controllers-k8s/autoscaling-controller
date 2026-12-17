@@ -1978,6 +1978,10 @@ func (rm *resourceManager) sdkDelete(
 	if err != nil {
 		return nil, err
 	}
+	if err := rm.removeTerminationHooksOnDelete(ctx, r.ko, input.AutoScalingGroupName); err != nil {
+		return nil, err
+	}
+
 	var resp *svcsdk.DeleteAutoScalingGroupOutput
 	_ = resp
 	resp, err = rm.sdkapi.DeleteAutoScalingGroup(ctx, input)
