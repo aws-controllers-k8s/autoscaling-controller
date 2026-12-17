@@ -233,7 +233,12 @@ type AutoScalingGroupSpec struct {
 	// and have the termination transition in EC2 Auto Scaling. Removing a
 	// hook also releases any pending termination actions for that hook,
 	// allowing instances to terminate before the hook handler completes.
-	// Defaults to false.
+	// Defaults to false. Omit the field or set it to false to use the
+	// standard force-delete path.
+	// ACK sends the group delete request only after hook cleanup succeeds.
+	// ACK retries retryable cleanup errors and skips hooks that it already
+	// removed. Terminal errors stop automatic retries. A persistent cleanup
+	// error can block deletion until an operator corrects the cause.
 	// +optional
 	RemoveTerminationHooksOnDelete *bool `json:"removeTerminationHooksOnDelete,omitempty"`
 	// The Amazon Resource Name (ARN) of the service-linked role that the Auto Scaling
